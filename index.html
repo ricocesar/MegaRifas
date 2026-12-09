@@ -358,8 +358,27 @@
     padding: .48rem 0;
     position: relative;
   }
-  .feed-content { display: inline-flex; animation: ticker 58s linear infinite; padding-left: 100%; }
-  .feed-content > span { padding-right: 2rem; color: #334155; font-size: .74rem; font-weight: 700; display: inline-flex; align-items: center; gap: .3rem; }
+  .feed-content {
+    display: flex;
+    width: max-content;
+    will-change: transform;
+    animation: feedSeamless 55s linear infinite;
+  }
+  .feed-track {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+  .feed-track > span { padding-right: 2rem; color: #334155; font-size: .74rem; font-weight: 700; display: inline-flex; align-items: center; gap: .3rem; }
+  .feed-wrap:hover .feed-content,
+  .feed-wrap:active .feed-content,
+  .feed-wrap.is-paused .feed-content {
+    animation-play-state: paused;
+  }
+  @keyframes feedSeamless {
+    0% { transform: translate3d(0, 0, 0); }
+    100% { transform: translate3d(-50%, 0, 0); }
+  }
   .feed-content .feed-num { color: #1D4ED8; font-family: ui-monospace, monospace; }
   .feed-content .feed-time { color: #94A3B8; font-size: .65rem; font-weight: 600; }
   .feed-tag {

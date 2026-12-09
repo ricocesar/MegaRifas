@@ -661,9 +661,8 @@ function renderizarFeed(
   if (sig === lastFeedSignature && content.childNodes.length > 0) return;
   lastFeedSignature = sig;
 
-  let html = '';
-  for (let k = 0; k < 2; k++) {
-    for (const it of feed) {
+  const singlePassHtml = feed
+    .map((it) => {
       const badge =
         it.estatus === 'PAGADO'
           ? '<span class="feed-tag feed-tag-paid">Pagado</span>'
@@ -676,10 +675,20 @@ function renderizarFeed(
           : it.estatus === 'ESPERA'
           ? 'reportó'
           : 'reservó';
-      html += `<span>${badge} <b>${escHtml(it.nombre)}</b> ${accion} <span class="feed-num">#${escHtml(it.numero)}</span> <span class="feed-time">· ${escHtml(haceTiempo(it.ts))}</span></span>`;
-    }
-  }
-  content.innerHTML = html;
+      return `<span>${badge} <b>${escHtml(it.nombre)}</b> ${accion} <span class="feed-num">#${escHtml(it.numero)}</span> <span class="feed-time">· ${escHtml(haceTiempo(it.ts))}</span></span>`;
+    })
+    .join('');
+
+  // Ensure each track fills desktop & mobile width seamlessly even with few entries
+  const minRepeats = Math.max(1, Math.ceil(6 / feed.length));
+  const trackHtml = singlePassHtml.repeat(minRepeats);
+  content.innerHTML =
+    `<div class="feed-track">${trackHtml}</div>` +
+    `<div class="feed-track" aria-hidden="true">${trackHtml}</div>`;
+
+  const trackItemCount = feed.length * minRepeats;
+  const durationSec = Math.max(48, Math.min(85, trackItemCount * 6));
+  content.style.animationDuration = `${durationSec}s`;
 }
 
 function sanitizeInstagramUrl(raw: string): string | null {
@@ -2290,6 +2299,14 @@ function wireEvents(): void {
     const el = e.target as HTMLInputElement;
     el.value = normalizeDigits(el.value);
   });
+
+  // Pause live feed marquee while touching on mobile devices
+  const feedWrap = document.querySelector<HTMLElement>('.feed-wrap');
+  if (feedWrap) {
+    feedWrap.addEventListener('touchstart', () => feedWrap.classList.add('is-paused'), { passive: true });
+    feedWrap.addEventListener('touchend', () => feedWrap.classList.remove('is-paused'), { passive: true });
+    feedWrap.addEventListener('touchcancel', () => feedWrap.classList.remove('is-paused'), { passive: true });
+  }
 
   // Keep exchange rate fresh when returning to the tab
   document.addEventListener('visibilitychange', () => {
