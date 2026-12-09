@@ -56,19 +56,32 @@ service cloud.firestore {
     }
 
     // ==================== VALIDATION BLUEPRINTS ====================
+    function isValidBrandLogo(val) {
+      return val is string
+        && val.size() <= 120000
+        && (
+          val == ''
+          || (val.size() <= 2000 && val.matches('^https?://.+'))
+          || val.matches('^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$')
+        );
+    }
+
     function isValidRaffleConfig(data) {
       return data.keys().hasAll([
         'tituloRifa', 'totalNumeros', 'precioTicketUSD', 'tasa', 'tasaManual',
         'premios', 'noticias', 'tickerNoticias', 'fechaSorteo', 'diasLimitePago',
-        'diasBloqueo', 'pmDatos', 'trDatos', 'binanceDatos', 'zelleDatos',
+        'diasBloqueo', 'pmDatos', 'zelleDatos',
         'efectivoDatos', 'usdtDatos', 'igUrl', 'waList', 'adminEmails', 'updatedAt'
       ])
       && data.keys().hasOnly([
+        'brandName', 'brandLogo',
         'tituloRifa', 'totalNumeros', 'precioTicketUSD', 'tasa', 'tasaManual',
         'premios', 'noticias', 'tickerNoticias', 'fechaSorteo', 'diasLimitePago',
         'diasBloqueo', 'pmDatos', 'trDatos', 'binanceDatos', 'zelleDatos',
         'efectivoDatos', 'usdtDatos', 'igUrl', 'waList', 'adminEmails', 'updatedAt'
       ])
+      && (!('brandName' in data) || (data.brandName is string && data.brandName.size() <= 80))
+      && (!('brandLogo' in data) || isValidBrandLogo(data.brandLogo))
       && data.tituloRifa is string && data.tituloRifa.size() <= 120
       && data.totalNumeros is int && data.totalNumeros >= 1 && data.totalNumeros <= 1000
       && data.precioTicketUSD is number && data.precioTicketUSD > 0 && data.precioTicketUSD <= 100000
@@ -81,8 +94,8 @@ service cloud.firestore {
       && data.diasLimitePago is int && data.diasLimitePago >= 1 && data.diasLimitePago <= 365
       && data.diasBloqueo is int && data.diasBloqueo >= 0 && data.diasBloqueo <= 365
       && data.pmDatos is string && data.pmDatos.size() <= 300
-      && data.trDatos is string && data.trDatos.size() <= 300
-      && data.binanceDatos is string && data.binanceDatos.size() <= 300
+      && (!('trDatos' in data) || (data.trDatos is string && data.trDatos.size() <= 300))
+      && (!('binanceDatos' in data) || (data.binanceDatos is string && data.binanceDatos.size() <= 300))
       && data.zelleDatos is string && data.zelleDatos.size() <= 300
       && data.efectivoDatos is string && data.efectivoDatos.size() <= 300
       && data.usdtDatos is string && data.usdtDatos.size() <= 300
@@ -192,6 +205,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && isAdmin()
         && incoming().diff(existing()).affectedKeys().hasOnly([
+          'brandName', 'brandLogo',
           'tituloRifa', 'totalNumeros', 'precioTicketUSD', 'tasa', 'tasaManual',
           'premios', 'noticias', 'tickerNoticias', 'fechaSorteo', 'diasLimitePago',
           'diasBloqueo', 'pmDatos', 'trDatos', 'binanceDatos', 'zelleDatos',
@@ -301,6 +315,7 @@ service cloud.firestore {
       allow create: if isValidId(reportId)
         && isValidPaymentReport(incoming())
         && !('correo' in incoming())
+        && incoming().metodo in ['Pago Móvil', 'Zelle', 'Efectivo', 'USDT']
         && 'amountBs' in incoming()
         && 'exchangeRate' in incoming()
         && incoming().amountBs == incoming().montoBs
@@ -309,7 +324,7 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().resolvedAt == null
         && (
-          !(incoming().metodo in ['Pago Móvil', 'Transferencia'])
+          incoming().metodo != 'Pago Móvil'
           || (
             isValidRefCode(incoming().referencia)
             && existsAfter(/databases/$(database)/documents/paymentReferences/$(incoming().referencia))

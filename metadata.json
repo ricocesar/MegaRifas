@@ -1,5 +1,8 @@
 {
   "name": "Mega Rifas",
   "description": "Plataforma interactiva de rifas para elegir números, consultar boletos, reportar pagos y administrar sorteos.",
-  "requestFramePermissions": []
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

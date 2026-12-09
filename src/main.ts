@@ -9,28 +9,30 @@ import {
 } from './firebase';
 import {
   DEFAULT_RAFFLE_CONFIG,
+  compressLogoImage,
   editTicketInFirestore,
   ensureConfigSeeded,
   fetchAdminAllData,
   fetchLiveBcvRate,
   getPaymentFrozenBs,
+  getTicketActivityTimestamp,
   isSixDigitRef,
   isValidAdminEmailFormat,
   normalizeAdminEmail,
   normalizeAdminEmails,
   normalizeDigits,
-  releaseAllReservedInFirestore,
   releaseSingleTicketInFirestore,
   reserveTicketsInFirestore,
   resetRaffleInFirestore,
   resolvePaymentInFirestore,
-  resyncBoardInFirestore,
+  sanitizeBrandLogoSrc,
   saveRaffleConfigInFirestore,
   sha256Hex,
   submitPaymentReportInFirestore,
   subscribeRaffleConfig,
   subscribeTickets,
-  type PaymentMethodLabel,
+  type ActivePaymentMethodLabel,
+  type LiveBcvRateResult,
   type PaymentReportDoc,
   type RaffleConfigData,
   type TicketContactDoc,
@@ -41,7 +43,7 @@ import { exportHistorialToPdf, exportPaymentsToPdf } from './pdfExport';
 
 const CACHE_KEY = 'mega_rifas_fb_cache_v1';
 const MY_PROFILE_KEY = 'mega_rifas_my_profile_v1';
-const METODOS_USD = new Set(['BZ', 'ZP', 'EF', 'US']);
+const BCV_FRESH_TTL_MS = 20_000;
 
 interface LocalCachePayload {
   ts: number;
@@ -74,19 +76,22 @@ interface WaPayload {
   montoBs: string;
 }
 
-type PaymentMethodCode = 'PM' | 'TR' | 'BZ' | 'ZP' | 'EF' | 'US';
+type PaymentMethodCode = 'PM' | 'ZP' | 'EF' | 'US';
 
-const METHOD_LABELS: Record<PaymentMethodCode, PaymentMethodLabel> = {
+const METODOS_USD = new Set<PaymentMethodCode>(['ZP', 'EF', 'US']);
+
+const METHOD_LABELS: Record<PaymentMethodCode, ActivePaymentMethodLabel> = {
   PM: 'Pago Móvil',
-  TR: 'Transferencia',
-  BZ: 'Binance',
   ZP: 'Zelle',
   EF: 'Efectivo',
   US: 'USDT',
 };
 
 let currentConfig: RaffleConfigData = { ...DEFAULT_RAFFLE_CONFIG };
-let liveBcvRate: number | null = null;
+let liveBcvInfo: LiveBcvRateResult | null = null;
+let lastBcvFetchMs = 0;
+let bcvFetchInFlight: Promise<LiveBcvRateResult | null> | null = null;
+let pendingBrandLogo = '';
 let currentTickets: Record<string, TicketDoc> = {};
 let seleccionados: string[] = [];
 let modoCheckoutActual: 'RESERVADO' | 'PAGAR' = 'RESERVADO';
@@ -94,6 +99,10 @@ let metodoPagoActual: PaymentMethodCode = 'PM';
 let participanteConsultado: LookupResult | null = null;
 let historialFiltro: 'TODOS' | 'PAGADO' | 'ESPERA' | 'RESERVADO' = 'TODOS';
 let lastBoardSignature = '';
+let lastTickerSignature = '';
+let lastFeedSignature = '';
+let lastTopSignature = '';
+let lastSupportSignature = '';
 let cfgDirty = false;
 let currentAdminUser: User | null = null;
 let isCurrentUserAdmin = false;
@@ -130,15 +139,65 @@ function parseLocaleNumber(val: string): number {
   return isFinite(n) ? n : NaN;
 }
 
+function getBrandName(): string {
+  return (currentConfig.brandName || DEFAULT_RAFFLE_CONFIG.brandName || 'MEGA RIFAS').trim();
+}
+
 function getEffectiveRate(): number {
   if (currentConfig.tasaManual > 0) return currentConfig.tasaManual;
-  if (liveBcvRate && liveBcvRate > 0) return liveBcvRate;
+  if (liveBcvInfo && liveBcvInfo.rate > 0) return liveBcvInfo.rate;
   return currentConfig.tasa > 0 ? currentConfig.tasa : 0;
 }
 
 function getTicketPriceBs(): number {
   const rate = getEffectiveRate();
   return Number((currentConfig.precioTicketUSD * rate).toFixed(2));
+}
+
+function actualizarHintBcvAdmin(): void {
+  const bcvHint = $('cfgBcvHint');
+  if (!bcvHint) return;
+  const rate = liveBcvInfo?.rate || currentConfig.tasa;
+  if (rate > 0) {
+    const fechaTxt = liveBcvInfo?.fecha
+      ? liveBcvInfo.isNextDay
+        ? ` (fecha valor ${liveBcvInfo.fecha} · tasa adelantada activa)`
+        : ` (fecha valor ${liveBcvInfo.fecha})`
+      : '';
+    bcvHint.textContent = `Tasa BCV vigente: Bs ${fmt(rate)}${fechaTxt}`;
+  } else {
+    bcvHint.textContent = 'Vacío = tasa BCV automática';
+  }
+}
+
+async function refreshLiveBcvRate(force = false): Promise<LiveBcvRateResult | null> {
+  if (!force && liveBcvInfo && Date.now() - lastBcvFetchMs < BCV_FRESH_TTL_MS) {
+    return liveBcvInfo;
+  }
+  if (bcvFetchInFlight) return bcvFetchInFlight;
+
+  bcvFetchInFlight = fetchLiveBcvRate()
+    .then((result) => {
+      if (result && result.rate > 0) {
+        const changed =
+          !liveBcvInfo ||
+          liveBcvInfo.rate !== result.rate ||
+          liveBcvInfo.fecha !== result.fecha;
+        liveBcvInfo = result;
+        lastBcvFetchMs = Date.now();
+        if (changed) {
+          renderAll();
+          actualizarMontosCheckoutEnVivo();
+        }
+        actualizarHintBcvAdmin();
+      }
+      return liveBcvInfo;
+    })
+    .finally(() => {
+      bcvFetchInFlight = null;
+    });
+
+  return bcvFetchInFlight;
 }
 
 function parseFechaSorteoDays(fechaStr: string): number | null {
@@ -190,6 +249,18 @@ function formatDateTime(ms: number | null): string {
   const hh = String(d.getHours()).padStart(2, '0');
   const min = String(d.getMinutes()).padStart(2, '0');
   return `${dd}/${mm} ${hh}:${min}`;
+}
+
+function formatDateTimeFull(ms: number | null): string {
+  if (!ms) return '';
+  const d = new Date(ms);
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yyyy = d.getFullYear();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const min = String(d.getMinutes()).padStart(2, '0');
+  const sec = String(d.getSeconds()).padStart(2, '0');
+  return `${dd}/${mm}/${yyyy} ${hh}:${min}:${sec}`;
 }
 
 function haceTiempo(ts: number): string {
@@ -385,14 +456,47 @@ function depurarSeleccionados(): void {
   });
 }
 
+function aplicarLogoEnElemento(
+  imgEl: HTMLImageElement | null,
+  fallbackEl: HTMLElement | null,
+  rawSrc: string
+): void {
+  const safeSrc = sanitizeBrandLogoSrc(rawSrc);
+  if (!imgEl || !fallbackEl) return;
+  if (!safeSrc) {
+    imgEl.removeAttribute('src');
+    imgEl.classList.add('hidden');
+    fallbackEl.classList.remove('hidden');
+    return;
+  }
+  imgEl.onerror = () => {
+    imgEl.classList.add('hidden');
+    fallbackEl.classList.remove('hidden');
+  };
+  if (imgEl.getAttribute('src') !== safeSrc) {
+    imgEl.src = safeSrc;
+  }
+  imgEl.classList.remove('hidden');
+  fallbackEl.classList.add('hidden');
+}
+
 function renderAll(): void {
   const cfg = currentConfig;
+  const brandName = getBrandName();
   const priceBs = getTicketPriceBs();
+
+  const brandEl = $('txtBrandName');
+  if (brandEl) brandEl.textContent = brandName;
+  aplicarLogoEnElemento(
+    $<HTMLImageElement>('brandLogoImg'),
+    $('brandLogoFallback'),
+    cfg.brandLogo
+  );
 
   const subtitulo = cfg.tituloRifa || 'JUEGA Y GANA';
   const subEl = $('txtSubtituloRifa');
   if (subEl) subEl.textContent = subtitulo;
-  document.title = cfg.tituloRifa ? `Mega Rifas · ${cfg.tituloRifa}` : 'Mega Rifas';
+  document.title = cfg.tituloRifa ? `${brandName} · ${cfg.tituloRifa}` : brandName;
 
   const bsEl = $('badgePrecioBs');
   if (bsEl) bsEl.textContent = priceBs > 0 ? `Bs ${fmt(priceBs)}` : 'Bs --';
@@ -411,21 +515,24 @@ function renderAll(): void {
     }
   }
 
-  // Ticker
-  const tickerRaw = cfg.tickerNoticias || cfg.noticias || '¡Bienvenidos a Mega Rifas!';
-  const tickerItems = tickerRaw
-    .split('|')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const items = tickerItems.length ? tickerItems : [tickerRaw];
-  let htmlTicker = '';
-  for (let k = 0; k < 2; k++) {
-    for (const it of items) {
-      htmlTicker += `<span>• ${escHtml(it)}</span>`;
+  // Ticker (skip DOM rewrite if unchanged to preserve smooth marquee animation)
+  const tickerRaw = cfg.tickerNoticias || cfg.noticias || `¡Bienvenidos a ${brandName}!`;
+  if (tickerRaw !== lastTickerSignature) {
+    lastTickerSignature = tickerRaw;
+    const tickerItems = tickerRaw
+      .split('|')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const items = tickerItems.length ? tickerItems : [tickerRaw];
+    let htmlTicker = '';
+    for (let k = 0; k < 2; k++) {
+      for (const it of items) {
+        htmlTicker += `<span>• ${escHtml(it)}</span>`;
+      }
     }
+    const tickerEl = $('tickerContent');
+    if (tickerEl) tickerEl.innerHTML = htmlTicker;
   }
-  const tickerEl = $('tickerContent');
-  if (tickerEl) tickerEl.innerHTML = htmlTicker;
 
   // Draw countdown
   const diasSorteo = parseFechaSorteoDays(cfg.fechaSorteo);
@@ -442,7 +549,7 @@ function renderAll(): void {
   const btnRes = $('btnReservarFlotante');
   if (btnRes) btnRes.classList.toggle('hidden', !isReservationAllowed());
 
-  // Stats, Top 3 & Feed computed live from tickets
+  // Stats, inclusive Top 3 (PAGADO + RESERVADO + ESPERA) & expanded Live Feed
   const total = cfg.totalNumeros;
   const dig = total >= 1000 ? 3 : 2;
   let vendidos = 0;
@@ -455,29 +562,23 @@ function renderAll(): void {
     const num = String(i).padStart(dig, '0');
     const t = currentTickets[num];
     if (!t || t.estatus === 'DISPONIBLE') continue;
-    if (t.estatus === 'PAGADO') {
-      vendidos++;
-      const key = t.cedulaHash || t.displayName;
-      const prev = buyerCounts.get(key);
-      if (prev) prev.cantidad++;
-      else buyerCounts.set(key, { displayName: t.displayName || 'Participante', cantidad: 1 });
-      feedItems.push({
-        nombre: t.displayName || 'Participante',
-        numero: num,
-        estatus: 'PAGADO',
-        ts: t.paidAtMs || t.updatedAtMs,
-      });
-    } else if (t.estatus === 'ESPERA') {
-      espera++;
-      feedItems.push({
-        nombre: t.displayName || 'Participante',
-        numero: num,
-        estatus: 'ESPERA',
-        ts: t.updatedAtMs,
-      });
-    } else if (t.estatus === 'RESERVADO') {
-      reservados++;
-    }
+
+    if (t.estatus === 'PAGADO') vendidos++;
+    else if (t.estatus === 'ESPERA') espera++;
+    else if (t.estatus === 'RESERVADO') reservados++;
+
+    const displayName = t.displayName || 'Participante';
+    const buyerKey = t.cedulaHash || displayName;
+    const prev = buyerCounts.get(buyerKey);
+    if (prev) prev.cantidad++;
+    else buyerCounts.set(buyerKey, { displayName, cantidad: 1 });
+
+    feedItems.push({
+      nombre: displayName,
+      numero: num,
+      estatus: t.estatus,
+      ts: getTicketActivityTimestamp(t),
+    });
   }
 
   const ocupados = vendidos + espera + reservados;
@@ -499,12 +600,12 @@ function renderAll(): void {
   }
 
   const top3 = Array.from(buyerCounts.values())
-    .sort((a, b) => b.cantidad - a.cantidad)
+    .sort((a, b) => b.cantidad - a.cantidad || a.displayName.localeCompare(b.displayName))
     .slice(0, 3);
   renderizarTop(top3);
 
   feedItems.sort((a, b) => b.ts - a.ts);
-  renderizarFeed(feedItems.slice(0, 15));
+  renderizarFeed(feedItems.slice(0, 20));
 
   renderizarSoporte(cfg.waList, cfg.igUrl);
   depurarSeleccionados();
@@ -524,6 +625,10 @@ function renderAll(): void {
 function renderizarTop(top: { displayName: string; cantidad: number }[]): void {
   const c = $('listaTopCompradores');
   if (!c) return;
+  const sig = top.map((t) => `${t.displayName}:${t.cantidad}`).join('|');
+  if (sig === lastTopSignature && c.childNodes.length > 0) return;
+  lastTopSignature = sig;
+
   if (!top.length) {
     c.className = 'text-center';
     c.innerHTML = '<span class="text-slate-400 text-xs">Aún sin compradores.</span>';
@@ -546,15 +651,32 @@ function renderizarFeed(
   const content = $('feedContent');
   if (!sec || !content) return;
   if (!feed.length) {
+    lastFeedSignature = '';
     sec.classList.add('hidden');
     return;
   }
   sec.classList.remove('hidden');
+
+  const sig = feed.map((it) => `${it.numero}:${it.estatus}:${it.nombre}:${it.ts}`).join('|');
+  if (sig === lastFeedSignature && content.childNodes.length > 0) return;
+  lastFeedSignature = sig;
+
   let html = '';
   for (let k = 0; k < 2; k++) {
     for (const it of feed) {
-      const emoji = it.estatus === 'PAGADO' ? '🟢' : '🟣';
-      html += `<span>${emoji} <b>${escHtml(it.nombre)}</b> compró <span class="feed-num">#${escHtml(it.numero)}</span> <span class="feed-time">· ${escHtml(haceTiempo(it.ts))}</span></span>`;
+      const badge =
+        it.estatus === 'PAGADO'
+          ? '<span class="feed-tag feed-tag-paid">Pagado</span>'
+          : it.estatus === 'ESPERA'
+          ? '<span class="feed-tag feed-tag-wait">Revisión</span>'
+          : '<span class="feed-tag feed-tag-res">Reserva</span>';
+      const accion =
+        it.estatus === 'PAGADO'
+          ? 'compró'
+          : it.estatus === 'ESPERA'
+          ? 'reportó'
+          : 'reservó';
+      html += `<span>${badge} <b>${escHtml(it.nombre)}</b> ${accion} <span class="feed-num">#${escHtml(it.numero)}</span> <span class="feed-time">· ${escHtml(haceTiempo(it.ts))}</span></span>`;
     }
   }
   content.innerHTML = html;
@@ -578,8 +700,13 @@ function sanitizeInstagramUrl(raw: string): string | null {
 function renderizarSoporte(waList: string[], igUrl: string): void {
   const c = $('contenedorBotonesSoporte');
   if (!c) return;
+  const brandName = getBrandName();
+  const sig = `${brandName}|${waList.join(',')}|${igUrl}`;
+  if (sig === lastSupportSignature && c.childNodes.length > 0) return;
+  lastSupportSignature = sig;
+
   let html = '';
-  const msg = encodeURIComponent('¡Hola! 👋 Vengo de Mega Rifas 🎟️✨');
+  const msg = encodeURIComponent(`¡Hola! 👋 Vengo de ${brandName} 🎟️✨`);
   const validWa = waList.map(normalizeDigits).filter(Boolean);
   validWa.forEach((tel, i) => {
     const label = validWa.length > 1 ? `WhatsApp ${i + 1}` : 'WhatsApp';
@@ -872,6 +999,22 @@ function pagarReservadosSeleccionados(): void {
 
 /* ==================== CHECKOUT ==================== */
 
+function actualizarMontosCheckoutEnVivo(): void {
+  const modal = $('modalCheckout');
+  if (!modal || modal.classList.contains('hidden')) return;
+  const totalBs = seleccionados.length * getTicketPriceBs();
+  const tBs = $('chkTotalBs');
+  if (tBs) tBs.textContent = `Bs ${fmt(totalBs)}`;
+  if (modoCheckoutActual === 'PAGAR' && METODOS_USD.has(metodoPagoActual)) {
+    const tel = normalizeDigits(currentConfig.waList[0] || '');
+    const msg = encodeURIComponent(
+      `¡Hola! 👋 Quiero pagar con *${METHOD_LABELS[metodoPagoActual]}*.\n\n🎟️ Números: #${seleccionados.join(', #')}\n💰 Monto: *Bs ${fmt(totalBs)}*\n\n¿Me indican cómo proceder? 🙏`
+    );
+    const link = $<HTMLAnchorElement>('btnWhatsAppSoporte');
+    if (link) link.href = tel ? `https://wa.me/${tel}?text=${msg}` : '#';
+  }
+}
+
 function abrirModalCheckout(modo: 'RESERVADO' | 'PAGAR'): void {
   if (!seleccionados.length) {
     notificar('Selecciona al menos un número', 'error');
@@ -915,11 +1058,16 @@ function abrirModalCheckout(modo: 'RESERVADO' | 'PAGAR'): void {
     blq?.classList.add('hidden');
   }
   abrirModal('modalCheckout');
+
+  // Always check latest BCV rate (including next-day published rate) when opening checkout
+  if (currentConfig.tasaManual <= 0) {
+    void refreshLiveBcvRate(true);
+  }
 }
 
 function cambiarMetodoPago(met: PaymentMethodCode): void {
   metodoPagoActual = met;
-  const metodos: PaymentMethodCode[] = ['PM', 'TR', 'BZ', 'ZP', 'EF', 'US'];
+  const metodos: PaymentMethodCode[] = ['PM', 'ZP', 'EF', 'US'];
   metodos.forEach((m) => $(`pm${m}`)?.classList.toggle('on', m === met));
 
   const esUSD = METODOS_USD.has(met);
@@ -931,8 +1079,6 @@ function cambiarMetodoPago(met: PaymentMethodCode): void {
   if (box) {
     const infoMap: Record<PaymentMethodCode, [string, string]> = {
       PM: ['💳 Pago Móvil', currentConfig.pmDatos || 'No configurado'],
-      TR: ['🏦 Transferencia', currentConfig.trDatos || 'No configurado'],
-      BZ: ['🪙 Binance Pay', currentConfig.binanceDatos || 'Coordina con soporte.'],
       ZP: ['💜 Zelle', currentConfig.zelleDatos || 'Coordina con soporte.'],
       EF: ['💵 Efectivo', currentConfig.efectivoDatos || 'Coordina con soporte.'],
       US: ['🪙 USDT', currentConfig.usdtDatos || 'Coordina con soporte.'],
@@ -1002,6 +1148,9 @@ async function ejecutarCheckout(): Promise<void> {
 
   setBtnLoading(btn, true, 'Enviando pago...');
   try {
+    if (currentConfig.tasaManual <= 0) {
+      await refreshLiveBcvRate(false);
+    }
     const purchasedNums = seleccionados.slice();
     const appliedRate = getEffectiveRate();
     const totalUSD = Number((purchasedNums.length * currentConfig.precioTicketUSD).toFixed(2));
@@ -1161,7 +1310,10 @@ function cambiarTabAdmin(tab: 'val' | 'vnc' | 'his' | 'cfg' | 'nue'): void {
   if (tab === 'val') void cargarPagosPendientesAdmin();
   if (tab === 'vnc') void cargarPorVencerAdmin();
   if (tab === 'his') void cargarHistorialAdmin();
-  if (tab === 'cfg' && !cfgDirty) cargarFormularioConfigAdmin();
+  if (tab === 'cfg') {
+    if (!cfgDirty) cargarFormularioConfigAdmin();
+    void refreshLiveBcvRate(true);
+  }
 }
 
 async function refrescarDatosAdmin(): Promise<AdminCache> {
@@ -1282,11 +1434,8 @@ async function cargarPagosPendientesAdmin(): Promise<void> {
     html += `<div>🔴 Vendidos: <b>${vendidos}</b></div>`;
     html += '</div></div>';
 
-    html += '<div class="grid grid-cols-2 sm:grid-cols-4 gap-2">';
-    html += '<button type="button" data-admin-action="resinc" class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 rounded-lg text-xs transition">🔄 Re-sinc</button>';
-    html += '<button type="button" data-admin-action="liberar-masivo" class="bg-amber-600 hover:bg-amber-700 text-white font-bold py-2 rounded-lg text-xs transition">🔓 Liberar</button>';
-    html += '<button type="button" data-admin-action="csv" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2 rounded-lg text-xs transition">📥 CSV</button>';
-    html += '<button type="button" data-admin-action="pdf-pagos" class="bg-slate-900 hover:bg-slate-800 text-white font-bold py-2 rounded-lg text-xs transition">📄 PDF Pagos</button>';
+    html += '<div>';
+    html += '<button type="button" data-admin-action="pdf-pagos" class="w-full bg-slate-900 hover:bg-slate-800 text-white font-bold py-2.5 rounded-xl text-xs transition flex items-center justify-center gap-1.5"><i class="fa-solid fa-file-pdf"></i> Exportar PDF de Pagos</button>';
     html += '</div>';
 
     html += '<div class="space-y-2.5">';
@@ -1355,6 +1504,7 @@ async function resolverPago(reportId: string, accion: 'APROBADO' | 'RECHAZADO', 
 function abrirModalWAConDatos(p: PaymentReportDoc): void {
   const nums = p.numeros.join(', #');
   const frozenBs = getPaymentFrozenBs(p, getEffectiveRate());
+  const brandName = getBrandName();
   waData = {
     nombre: p.nombre,
     numeros: nums,
@@ -1363,7 +1513,7 @@ function abrirModalWAConDatos(p: PaymentReportDoc): void {
   };
   const telEl = $<HTMLInputElement>('waTelefono');
   if (telEl) telEl.value = normalizeDigits(p.telefono);
-  const msg = `¡Hola *${p.nombre}*! 🎉\n\n✅ Tu pago por *Bs ${fmt(frozenBs)}* (Ref: *${p.referencia}*) ha sido *APROBADO*.\n\n🎟️ Números: *#${nums}*\n\n¡Mucha suerte en el sorteo! 🍀\n*Mega Rifas*`;
+  const msg = `¡Hola *${p.nombre}*! 🎉\n\n✅ Tu pago por *Bs ${fmt(frozenBs)}* (Ref: *${p.referencia}*) ha sido *APROBADO*.\n\n🎟️ Números: *#${nums}*\n\n¡Mucha suerte en el sorteo! 🍀\n*${brandName}*`;
   const prev = $('waPreview');
   if (prev) prev.innerHTML = escHtml(msg).replace(/\*(.*?)\*/g, '<b>$1</b>').replace(/\n/g, '<br>');
   abrirModal('modalWA');
@@ -1376,9 +1526,10 @@ function enviarWAConfirmado(): void {
     return;
   }
   if (!waData) return;
+  const brandName = getBrandName();
   const normalized = tel.length === 11 && tel.startsWith('0') ? `58${tel.slice(1)}` : tel;
   const msg = encodeURIComponent(
-    `¡Hola *${waData.nombre}*! 🎉\n\n✅ Tu pago por *Bs ${waData.montoBs}* (Ref: *${waData.ref}*) ha sido *APROBADO*.\n\n🎟️ Números: *#${waData.numeros}*\n\n¡Mucha suerte en el sorteo! 🍀\n*Mega Rifas*`
+    `¡Hola *${waData.nombre}*! 🎉\n\n✅ Tu pago por *Bs ${waData.montoBs}* (Ref: *${waData.ref}*) ha sido *APROBADO*.\n\n🎟️ Números: *#${waData.numeros}*\n\n¡Mucha suerte en el sorteo! 🍀\n*${brandName}*`
   );
   const a = document.createElement('a');
   a.href = `https://wa.me/${normalized}?text=${msg}`;
@@ -1403,6 +1554,7 @@ async function cargarPorVencerAdmin(): Promise<void> {
         '<div class="subcard text-center text-slate-500 py-6 text-xs">🎉 No hay reservas por vencer ni vencidas.</div>';
       return;
     }
+    const brandName = getBrandName();
     let html = '<p class="text-xs text-slate-500 font-semibold">Reservas que vencen en ≤3 días o ya vencidas.</p>';
     for (const it of lista) {
       const urgente = it.vencida ? 'bg-rose-50 border-rose-300' : 'bg-amber-50 border-amber-300';
@@ -1414,7 +1566,7 @@ async function cargarPorVencerAdmin(): Promise<void> {
       const telRaw = normalizeDigits(it.telefono);
       const telWA = telRaw.length === 11 && telRaw.startsWith('0') ? `58${telRaw.slice(1)}` : telRaw;
       const numsTxt = it.numeros.join(', #');
-      const msgWA = `¡Hola *${it.nombre}*! 👋\n\nTe recordamos que tienes boletos reservados en *Mega Rifas* 🎟️\n\n🎟️ Números: *#${numsTxt}*\n\n⏰ ${it.vencida ? 'Tu reserva está *vencida*. Urgente para no perder los números.' : 'Completa tu pago para no perder tus números.'}\n\n*Mega Rifas*`;
+      const msgWA = `¡Hola *${it.nombre}*! 👋\n\nTe recordamos que tienes boletos reservados en *${brandName}* 🎟️\n\n🎟️ Números: *#${numsTxt}*\n\n⏰ ${it.vencida ? 'Tu reserva está *vencida*. Urgente para no perder los números.' : 'Completa tu pago para no perder tus números.'}\n\n*${brandName}*`;
 
       html += `<div class="subcard border ${urgente} space-y-1.5">`;
       html += '<div class="flex justify-between items-start gap-2">';
@@ -1453,9 +1605,15 @@ async function cargarHistorialAdmin(): Promise<void> {
     html += '<button type="button" data-admin-action="pdf-hist" class="bg-slate-900 hover:bg-slate-800 text-white font-bold px-3 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0 transition">📄 PDF</button>';
     html += '</div>';
 
+    // Strict chronological order: most recent -> oldest by exact date & time timestamp
     const lista = Object.values(data.tickets)
       .filter((t) => t.estatus !== 'DISPONIBLE' && (historialFiltro === 'TODOS' || t.estatus === historialFiltro))
-      .sort((a, b) => a.numero.localeCompare(b.numero));
+      .sort((a, b) => {
+        const diff = getTicketActivityTimestamp(b) - getTicketActivityTimestamp(a);
+        if (diff !== 0) return diff;
+        if (b.updatedAtMs !== a.updatedAtMs) return b.updatedAtMs - a.updatedAtMs;
+        return a.numero.localeCompare(b.numero);
+      });
 
     if (!lista.length) {
       html += '<div class="subcard text-center text-slate-500 py-5 text-xs">Sin registros en este filtro.</div>';
@@ -1463,6 +1621,7 @@ async function cargarHistorialAdmin(): Promise<void> {
       return;
     }
 
+    const brandName = getBrandName();
     const colores: Record<string, string> = {
       PAGADO: 'bg-slate-50 text-slate-800 border-slate-300',
       ESPERA: 'bg-purple-50 text-purple-800 border-purple-200',
@@ -1477,6 +1636,7 @@ async function cargarHistorialAdmin(): Promise<void> {
       const telefono = c?.telefono || '';
       const telDigits = normalizeDigits(telefono);
       const telWA = telDigits.length === 11 && telDigits.startsWith('0') ? `58${telDigits.slice(1)}` : telDigits;
+      const activityTs = getTicketActivityTimestamp(t);
 
       html += `<div class="subcard border ${cls} space-y-1">`;
       html += '<div class="flex justify-between items-start">';
@@ -1485,13 +1645,18 @@ async function cargarHistorialAdmin(): Promise<void> {
       html += '</div>';
       html += `<div class="text-xs text-slate-800 font-bold">${escHtml(nombre)}</div>`;
       html += `<div class="text-[11px] text-slate-500 font-mono">C.I. ${escHtml(cedula)}${telefono ? ` · ${escHtml(telefono)}` : ''}</div>`;
-      if (t.reservedAtMs) html += `<div class="text-[10px] text-slate-500">Reservado: ${escHtml(formatDateTime(t.reservedAtMs))}</div>`;
-      if (t.paidAtMs) html += `<div class="text-[10px] text-emerald-700 font-bold">Pagado: ${escHtml(formatDateTime(t.paidAtMs))}</div>`;
+      if (t.estatus === 'PAGADO' && activityTs) {
+        html += `<div class="text-[10px] text-emerald-700 font-bold font-mono">Pagado: ${escHtml(formatDateTimeFull(activityTs))}</div>`;
+      } else if (t.estatus === 'ESPERA' && activityTs) {
+        html += `<div class="text-[10px] text-purple-700 font-bold font-mono">En revisión: ${escHtml(formatDateTimeFull(activityTs))}</div>`;
+      } else if (activityTs) {
+        html += `<div class="text-[10px] text-slate-600 font-mono">Reservado: ${escHtml(formatDateTimeFull(activityTs))}</div>`;
+      }
 
       const acciones: string[] = [];
       if (t.estatus === 'RESERVADO' && telWA) {
         const msg = encodeURIComponent(
-          `¡Hola *${nombre}*! 👋\n\nTe recordamos que tienes el boleto *#${t.numero}* reservado en *Mega Rifas* 🎟️\n\n⏰ Completa tu pago antes del límite.\n\n*Mega Rifas*`
+          `¡Hola *${nombre}*! 👋\n\nTe recordamos que tienes el boleto *#${t.numero}* reservado en *${brandName}* 🎟️\n\n⏰ Completa tu pago antes del límite.\n\n*${brandName}*`
         );
         acciones.push(
           `<a href="https://wa.me/${telWA}?text=${msg}" target="_blank" rel="noopener noreferrer" class="flex-1 bg-emerald-600 text-white font-bold py-1.5 rounded-lg text-xs text-center">📱 Recordar</a>`
@@ -1571,98 +1736,7 @@ function confirmarLiberarTicket(numero: string): void {
   );
 }
 
-function ejecutarResincronizar(): void {
-  if (!exigirSesionAdminEnPanel()) return;
-  mostrarConfirm(
-    '¿Resincronizar tablero?',
-    'Revisa todos los reportes de pago aprobados y pendientes para garantizar que el tablero esté 100% alineado.',
-    'fa-rotate',
-    async (ok) => {
-      if (!ok) return;
-      notificar('Resincronizando...', 'info');
-      try {
-        const cambios = await resyncBoardInFirestore();
-        notificar(`✅ Resincronización lista (${cambios} ajuste(s))`, 'success');
-        await cargarPagosPendientesAdmin();
-      } catch (e) {
-        notificar(formatErrorMessage(e, 'admin'), 'error');
-      }
-    }
-  );
-}
 
-function ejecutarLiberarMasivo(): void {
-  if (!exigirSesionAdminEnPanel()) return;
-  mostrarConfirm(
-    '¿Liberar todas las reservas?',
-    'Todos los números en estado <b>RESERVADO</b> volverán a estar <b>DISPONIBLES</b>. Los boletos en revisión o pagados NO se tocan.',
-    'fa-triangle-exclamation',
-    async (ok) => {
-      if (!ok) return;
-      notificar('Liberando reservas...', 'info');
-      try {
-        const liberados = await releaseAllReservedInFirestore();
-        notificar(`✅ ${liberados} número(s) liberado(s)`, 'success');
-        await cargarPagosPendientesAdmin();
-      } catch (e) {
-        notificar(formatErrorMessage(e, 'admin'), 'error');
-      }
-    },
-    true
-  );
-}
-
-async function exportarCSVAdmin(): Promise<void> {
-  if (!exigirSesionAdminEnPanel()) return;
-  try {
-    const data = adminDataCache || (await refrescarDatosAdmin());
-    const rate = getEffectiveRate();
-    const rows: string[][] = [
-      [
-        'Fecha',
-        'Participante',
-        'Cedula',
-        'Telefono',
-        'Boletos',
-        'Metodo',
-        'Referencia',
-        'Monto Bs',
-        'Monto $',
-        'Tasa Bs/$',
-        'Estatus',
-      ],
-    ];
-    for (const p of data.payments) {
-      const frozenBs = getPaymentFrozenBs(p, rate);
-      rows.push([
-        formatDateTime(p.createdAtMs),
-        p.nombre,
-        p.cedula,
-        p.telefono || '',
-        p.numeros.map((n) => `#${n}`).join(', '),
-        p.metodo,
-        p.referencia,
-        fmt(frozenBs),
-        fmt(p.montoUSD),
-        p.exchangeRate > 0 ? fmt(p.exchangeRate) : '',
-        p.estatus,
-      ]);
-    }
-    const csv = rows
-      .map((r) => r.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(','))
-      .join('\n');
-    const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `mega-rifas-pagos-${new Date().toISOString().slice(0, 10)}.csv`;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    notificar('✅ CSV de Pagos descargado', 'success');
-  } catch (e) {
-    notificar(formatErrorMessage(e, 'admin'), 'error');
-  }
-}
 
 async function exportarPagosPDFAdmin(): Promise<void> {
   if (!exigirSesionAdminEnPanel()) return;
@@ -1829,12 +1903,34 @@ function mostrarFeedbackConfig(tipo: 'success' | 'error', html: string): void {
   box.classList.remove('hidden');
 }
 
+function actualizarPreviewLogoAdmin(src: string): void {
+  aplicarLogoEnElemento(
+    $<HTMLImageElement>('cfgBrandLogoPreview'),
+    $('cfgBrandLogoFallbackIcon'),
+    src
+  );
+}
+
 function cargarFormularioConfigAdmin(): void {
   const c = currentConfig;
   const setVal = (id: string, v: string) => {
     const el = $<HTMLInputElement | HTMLTextAreaElement>(id);
     if (el) el.value = v;
   };
+  setVal('cfgBrandName', c.brandName || DEFAULT_RAFFLE_CONFIG.brandName);
+  pendingBrandLogo = sanitizeBrandLogoSrc(c.brandLogo);
+  const logoUrlEl = $<HTMLInputElement>('cfgBrandLogoUrl');
+  if (logoUrlEl) {
+    const isDataUri = pendingBrandLogo.startsWith('data:image/');
+    logoUrlEl.value = isDataUri ? '' : pendingBrandLogo;
+    logoUrlEl.placeholder = isDataUri
+      ? 'Imagen subida guardada (pega una URL para reemplazar)'
+      : 'https://ejemplo.com/logo.png';
+  }
+  const logoFileEl = $<HTMLInputElement>('cfgBrandLogoFile');
+  if (logoFileEl) logoFileEl.value = '';
+  actualizarPreviewLogoAdmin(pendingBrandLogo);
+
   setVal('cfgTitulo', c.tituloRifa);
   setVal('cfgTotal', String(c.totalNumeros));
   setVal('cfgPrecio', String(c.precioTicketUSD));
@@ -1846,8 +1942,6 @@ function cargarFormularioConfigAdmin(): void {
   setVal('cfgDiasPago', String(c.diasLimitePago));
   setVal('cfgDiasBloqueo', String(c.diasBloqueo));
   setVal('cfgPM', c.pmDatos);
-  setVal('cfgTR', c.trDatos);
-  setVal('cfgBZ', c.binanceDatos);
   setVal('cfgZP', c.zelleDatos);
   setVal('cfgEF', c.efectivoDatos);
   setVal('cfgUS', c.usdtDatos);
@@ -1856,11 +1950,7 @@ function cargarFormularioConfigAdmin(): void {
   setVal('cfgWA2', c.waList[1] || '');
   setVal('cfgWA3', c.waList[2] || '');
 
-  const bcvHint = $('cfgBcvHint');
-  if (bcvHint) {
-    const rate = liveBcvRate || c.tasa;
-    bcvHint.textContent = rate > 0 ? `Tasa BCV actual: Bs ${fmt(rate)}` : 'Vacío = tasa BCV automática';
-  }
+  actualizarHintBcvAdmin();
   renderizarListaAdminEmails();
   cfgDirty = false;
 }
@@ -1870,6 +1960,15 @@ async function guardarConfigAdmin(): Promise<void> {
   ocultarFeedbackConfig();
   const getVal = (id: string) => ($<HTMLInputElement | HTMLTextAreaElement>(id)?.value || '').trim();
 
+  const brandName = getVal('cfgBrandName') || DEFAULT_RAFFLE_CONFIG.brandName;
+  const brandLogoUrlInput = getVal('cfgBrandLogoUrl');
+  let resolvedBrandLogo = '';
+  if (brandLogoUrlInput) {
+    resolvedBrandLogo = sanitizeBrandLogoSrc(brandLogoUrlInput);
+  } else if (pendingBrandLogo) {
+    resolvedBrandLogo = sanitizeBrandLogoSrc(pendingBrandLogo);
+  }
+
   const totalNumeros = parseInt(getVal('cfgTotal'), 10);
   const precioTicketUSD = parseLocaleNumber(getVal('cfgPrecio'));
   const tasaManualRaw = getVal('cfgTasaManual');
@@ -1878,6 +1977,9 @@ async function guardarConfigAdmin(): Promise<void> {
   const diasBloqueo = parseInt(getVal('cfgDiasBloqueo'), 10);
 
   const errores: string[] = [];
+  if (brandLogoUrlInput && !resolvedBrandLogo) {
+    errores.push('La URL del logotipo debe ser un enlace válido (https://...) o una imagen compatible.');
+  }
   if (!isFinite(totalNumeros) || totalNumeros < 1 || totalNumeros > 1000) {
     errores.push('Total Números debe estar entre 1 y 1000.');
   }
@@ -1906,10 +2008,12 @@ async function guardarConfigAdmin(): Promise<void> {
     .slice(0, 3);
 
   const nextConfig: RaffleConfigData = {
+    brandName,
+    brandLogo: resolvedBrandLogo,
     tituloRifa: getVal('cfgTitulo'),
     totalNumeros,
     precioTicketUSD,
-    tasa: tasaManual > 0 ? tasaManual : (liveBcvRate || currentConfig.tasa || 0),
+    tasa: tasaManual > 0 ? tasaManual : (liveBcvInfo?.rate || currentConfig.tasa || 0),
     tasaManual: tasaManual > 0 ? tasaManual : 0,
     premios: getVal('cfgPremios'),
     noticias: getVal('cfgNoticias'),
@@ -1918,8 +2022,6 @@ async function guardarConfigAdmin(): Promise<void> {
     diasLimitePago,
     diasBloqueo,
     pmDatos: getVal('cfgPM'),
-    trDatos: getVal('cfgTR'),
-    binanceDatos: getVal('cfgBZ'),
     zelleDatos: getVal('cfgZP'),
     efectivoDatos: getVal('cfgEF'),
     usdtDatos: getVal('cfgUS'),
@@ -1934,6 +2036,7 @@ async function guardarConfigAdmin(): Promise<void> {
   try {
     const saved = await saveRaffleConfigInFirestore(nextConfig);
     currentConfig = saved;
+    pendingBrandLogo = saved.brandLogo;
     configExistsInDb = true;
     cfgDirty = false;
     guardarCacheLocal();
@@ -2030,12 +2133,8 @@ function wireEvents(): void {
       return;
     }
     const admAct = target.closest<HTMLElement>('[data-admin-action]');
-    if (admAct) {
-      const act = admAct.dataset.adminAction;
-      if (act === 'resinc') ejecutarResincronizar();
-      if (act === 'liberar-masivo') ejecutarLiberarMasivo();
-      if (act === 'csv') void exportarCSVAdmin();
-      if (act === 'pdf-pagos') void exportarPagosPDFAdmin();
+    if (admAct?.dataset.adminAction === 'pdf-pagos') {
+      void exportarPagosPDFAdmin();
     }
   });
 
@@ -2091,8 +2190,48 @@ function wireEvents(): void {
   $('btnPagarFlotante')?.addEventListener('click', () => abrirModalCheckout('PAGAR'));
   $('btnEjecutarCheckout')?.addEventListener('click', () => void ejecutarCheckout());
 
-  (['PM', 'TR', 'BZ', 'ZP', 'EF', 'US'] as PaymentMethodCode[]).forEach((code) => {
+  (['PM', 'ZP', 'EF', 'US'] as PaymentMethodCode[]).forEach((code) => {
     $(`pm${code}`)?.addEventListener('click', () => cambiarMetodoPago(code));
+  });
+
+  $('cfgBrandLogoUrl')?.addEventListener('input', (e) => {
+    const raw = (e.target as HTMLInputElement).value.trim();
+    pendingBrandLogo = raw ? sanitizeBrandLogoSrc(raw) : '';
+    actualizarPreviewLogoAdmin(pendingBrandLogo);
+  });
+
+  $('cfgBrandLogoFile')?.addEventListener('change', async (e) => {
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      const compressed = await compressLogoImage(file);
+      pendingBrandLogo = compressed;
+      const urlEl = $<HTMLInputElement>('cfgBrandLogoUrl');
+      if (urlEl) {
+        urlEl.value = '';
+        urlEl.placeholder = 'Imagen subida lista para guardar (pulsa Guardar Cambios)';
+      }
+      actualizarPreviewLogoAdmin(pendingBrandLogo);
+      cfgDirty = true;
+      notificar('✅ Logotipo listo. Pulsa "Guardar Cambios" para aplicarlo.', 'success');
+    } catch (err) {
+      notificar(formatErrorMessage(err, 'admin'), 'error');
+      input.value = '';
+    }
+  });
+
+  $('btnClearBrandLogo')?.addEventListener('click', () => {
+    pendingBrandLogo = '';
+    const urlEl = $<HTMLInputElement>('cfgBrandLogoUrl');
+    const fileEl = $<HTMLInputElement>('cfgBrandLogoFile');
+    if (urlEl) {
+      urlEl.value = '';
+      urlEl.placeholder = 'https://ejemplo.com/logo.png';
+    }
+    if (fileEl) fileEl.value = '';
+    actualizarPreviewLogoAdmin('');
+    cfgDirty = true;
   });
 
   $('btnAbrirAdmin')?.addEventListener('click', () => void abrirModalAdminSeguro());
@@ -2102,6 +2241,7 @@ function wireEvents(): void {
   $('btnRecargarConfig')?.addEventListener('click', () => {
     cfgDirty = false;
     cargarFormularioConfigAdmin();
+    void refreshLiveBcvRate(true);
     notificar('Valores sincronizados desde Firebase', 'info');
   });
   $('btnReiniciarRifa')?.addEventListener('click', ejecutarNuevaRifa);
@@ -2150,6 +2290,13 @@ function wireEvents(): void {
     const el = e.target as HTMLInputElement;
     el.value = normalizeDigits(el.value);
   });
+
+  // Keep exchange rate fresh when returning to the tab
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && currentConfig.tasaManual <= 0) {
+      void refreshLiveBcvRate(false);
+    }
+  });
 }
 
 function initApp(): void {
@@ -2159,20 +2306,15 @@ function initApp(): void {
   // 1) Instant 0ms paint from localStorage cache (or board skeleton on first visit)
   const cached = leerCacheLocal();
   if (cached) {
-    currentConfig = cached.config;
+    currentConfig = { ...DEFAULT_RAFFLE_CONFIG, ...cached.config };
     currentTickets = cached.tickets;
     renderAll();
   } else {
     renderizarSkeletonTablero();
   }
 
-  // 2) Background BCV rate check
-  void fetchLiveBcvRate().then((rate) => {
-    if (rate && rate > 0) {
-      liveBcvRate = rate;
-      renderAll();
-    }
-  });
+  // 2) Immediate fresh BCV rate fetch (adopts next-day published rate without waiting for midnight)
+  void refreshLiveBcvRate(true);
 
   // 3) Public-only Firestore realtime listeners (silent fallback on transient/auth issues)
   subscribeRaffleConfig(

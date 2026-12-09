@@ -17,15 +17,18 @@ import { ADMIN_BOOTSTRAP_EMAIL, db, handleFirestoreError, OperationType } from '
 
 export type TicketStatus = 'DISPONIBLE' | 'RESERVADO' | 'ESPERA' | 'PAGADO';
 export type PaymentStatus = 'PENDIENTE' | 'APROBADO' | 'RECHAZADO';
-export type PaymentMethodLabel =
-  | 'Pago Móvil'
-  | 'Transferencia'
-  | 'Binance'
-  | 'Zelle'
-  | 'Efectivo'
-  | 'USDT';
+export type ActivePaymentMethodLabel = 'Pago Móvil' | 'Zelle' | 'Efectivo' | 'USDT';
+export type PaymentMethodLabel = ActivePaymentMethodLabel | 'Transferencia' | 'Binance';
+
+export interface LiveBcvRateResult {
+  rate: number;
+  fecha: string;
+  isNextDay: boolean;
+}
 
 export interface RaffleConfigData {
+  brandName: string;
+  brandLogo: string;
   tituloRifa: string;
   totalNumeros: number;
   precioTicketUSD: number;
@@ -38,8 +41,6 @@ export interface RaffleConfigData {
   diasLimitePago: number;
   diasBloqueo: number;
   pmDatos: string;
-  trDatos: string;
-  binanceDatos: string;
   zelleDatos: string;
   efectivoDatos: string;
   usdtDatos: string;
@@ -88,6 +89,8 @@ export interface PaymentReportDoc {
 }
 
 export const DEFAULT_RAFFLE_CONFIG: RaffleConfigData = {
+  brandName: 'MEGA RIFAS',
+  brandLogo: '',
   tituloRifa: 'Diciembre',
   totalNumeros: 50,
   precioTicketUSD: 5,
@@ -101,8 +104,6 @@ export const DEFAULT_RAFFLE_CONFIG: RaffleConfigData = {
   diasLimitePago: 15,
   diasBloqueo: 3,
   pmDatos: 'Banco: Bancamiga (0172) • Tel: 04129023035 • C.I: 11849041',
-  trDatos: 'Bancamiga Cta Corriente: 0172-0000-00-0000000000',
-  binanceDatos: 'Escribe a soporte para coordinar pago por Binance Pay.',
   zelleDatos: 'Escribe a soporte para coordinar pago por Zelle.',
   efectivoDatos: 'Escribe a soporte para coordinar pago en efectivo.',
   usdtDatos: 'Escribe a soporte para coordinar pago por USDT.',
@@ -111,10 +112,8 @@ export const DEFAULT_RAFFLE_CONFIG: RaffleConfigData = {
   adminEmails: [ADMIN_BOOTSTRAP_EMAIL.toLowerCase()],
 };
 
-const VALID_METHODS = new Set<PaymentMethodLabel>([
+const VALID_ACTIVE_METHODS = new Set<ActivePaymentMethodLabel>([
   'Pago Móvil',
-  'Transferencia',
-  'Binance',
   'Zelle',
   'Efectivo',
   'USDT',
@@ -182,27 +181,170 @@ export async function sha256Hex(input: string): Promise<string> {
   return bytes.map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export async function fetchLiveBcvRate(): Promise<number | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6000);
+function getTodayVenezuelaIso(): string {
   try {
-    const res = await fetch('https://ve.dolarapi.com/v1/dolares/oficial', {
-      cache: 'no-store',
-      signal: controller.signal,
-    });
-    if (!res.ok) return null;
-    const json = (await res.json()) as { promedio?: number; venta?: number };
-    const rate = Number(json.promedio || json.venta || 0);
-    return isFinite(rate) && rate > 0 ? Number(rate.toFixed(2)) : null;
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Caracas' }).format(new Date());
   } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
+    const ve = new Date(Date.now() - 4 * 3600 * 1000);
+    return ve.toISOString().slice(0, 10);
   }
+}
+
+function extractIsoDate(raw: unknown): string {
+  const s = String(raw || '').trim();
+  const match = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : '';
+}
+
+/**
+ * Fetches the newest published BCV rate immediately — including next-day,
+ * Friday-for-Monday, or holiday-ahead value dates published before midnight —
+ * bypassing browser and CDN caches.
+ */
+export async function fetchLiveBcvRate(): Promise<LiveBcvRateResult | null> {
+  const bust = Date.now();
+  const fetchJson = async (url: string): Promise<unknown> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6500);
+    try {
+      const res = await fetch(url, {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      if (!res.ok) return null;
+      return await res.json();
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const [histRaw, officialRaw] = await Promise.all([
+    fetchJson(`https://ve.dolarapi.com/v1/historicos/dolares/oficial?_t=${bust}`),
+    fetchJson(`https://ve.dolarapi.com/v1/dolares/oficial?_t=${bust}`),
+  ]);
+
+  let bestRate = 0;
+  let bestFecha = '';
+
+  const consider = (rateRaw: unknown, fechaRaw: unknown) => {
+    const rate = Number(rateRaw);
+    if (!isFinite(rate) || rate <= 0) return;
+    const fecha = extractIsoDate(fechaRaw);
+    if (!bestRate || (fecha && (!bestFecha || fecha > bestFecha))) {
+      bestRate = Number(rate.toFixed(2));
+      bestFecha = fecha;
+    } else if (fecha === bestFecha && bestRate <= 0) {
+      bestRate = Number(rate.toFixed(2));
+    }
+  };
+
+  if (Array.isArray(histRaw)) {
+    // Scan the tail (most recent entries) and keep the strictly newest value date
+    const recent = histRaw.slice(-30) as Array<{
+      fecha?: string;
+      promedio?: number;
+      venta?: number;
+    }>;
+    for (const entry of recent) {
+      consider(entry?.promedio || entry?.venta, entry?.fecha);
+    }
+  }
+
+  if (officialRaw && typeof officialRaw === 'object') {
+    const o = officialRaw as {
+      promedio?: number;
+      venta?: number;
+      fechaActualizacion?: string;
+      fecha?: string;
+    };
+    consider(o.promedio || o.venta, o.fecha || o.fechaActualizacion);
+  }
+
+  if (!bestRate) return null;
+  const todayVe = getTodayVenezuelaIso();
+  return {
+    rate: bestRate,
+    fecha: bestFecha || todayVe,
+    isNextDay: Boolean(bestFecha && bestFecha > todayVe),
+  };
+}
+
+export function sanitizeBrandLogoSrc(raw: unknown): string {
+  const trimmed = String(raw === undefined || raw === null ? '' : raw).trim();
+  if (!trimmed || trimmed.length > 120000) return '';
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^https?:\/\//i.test(trimmed) && trimmed.length <= 2000) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.href;
+      }
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+export async function compressLogoImage(file: File): Promise<string> {
+  if (!file.type || !/^image\/(png|jpeg|jpg|webp|gif)$/i.test(file.type)) {
+    throw new Error('Formato de imagen no permitido. Usa PNG, JPG, WEBP o GIF.');
+  }
+  if (file.size > 6 * 1024 * 1024) {
+    throw new Error('La imagen es demasiado pesada (máximo 6 MB).');
+  }
+
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('No se pudo leer el archivo de imagen.'));
+    reader.readAsDataURL(file);
+  });
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('El archivo no es una imagen válida.'));
+    el.src = dataUrl;
+  });
+
+  const maxDim = 240;
+  const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+  const w = Math.max(1, Math.round((img.width || maxDim) * scale));
+  const h = Math.max(1, Math.round((img.height || maxDim) * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('No se pudo procesar la imagen en este navegador.');
+  ctx.clearRect(0, 0, w, h);
+  ctx.drawImage(img, 0, 0, w, h);
+
+  const candidates = [
+    canvas.toDataURL('image/webp', 0.85),
+    canvas.toDataURL('image/png'),
+    canvas.toDataURL('image/jpeg', 0.82),
+  ];
+  const valid = candidates.find((c) => c.length <= 110000 && sanitizeBrandLogoSrc(c));
+  if (!valid) {
+    throw new Error('El logotipo comprimido supera el límite permitido. Prueba una imagen más simple.');
+  }
+  return valid;
 }
 
 export function isSixDigitRef(ref: string): boolean {
   return /^[0-9]{6}$/.test(ref);
+}
+
+export function getTicketActivityTimestamp(t: TicketDoc): number {
+  if (t.estatus === 'PAGADO') return t.paidAtMs || t.updatedAtMs || t.reservedAtMs || 0;
+  if (t.estatus === 'RESERVADO') return t.reservedAtMs || t.updatedAtMs || 0;
+  return t.updatedAtMs || t.reservedAtMs || t.paidAtMs || 0;
 }
 
 export function getPaymentFrozenBs(p: PaymentReportDoc, fallbackRate = 0): number {
@@ -224,7 +366,10 @@ function parseConfigSnapshot(raw: Record<string, unknown> | undefined): RaffleCo
   const diasBloq = Number(raw.diasBloqueo);
   const waRaw = Array.isArray(raw.waList) ? raw.waList : DEFAULT_RAFFLE_CONFIG.waList;
 
+  const rawBrand = raw.brandName !== undefined ? clampStr(raw.brandName, 80) : '';
   return {
+    brandName: rawBrand || DEFAULT_RAFFLE_CONFIG.brandName,
+    brandLogo: sanitizeBrandLogoSrc(raw.brandLogo),
     tituloRifa: raw.tituloRifa !== undefined ? clampStr(raw.tituloRifa, 120) : DEFAULT_RAFFLE_CONFIG.tituloRifa,
     totalNumeros: total,
     precioTicketUSD: isFinite(precio) && precio > 0 ? precio : DEFAULT_RAFFLE_CONFIG.precioTicketUSD,
@@ -237,8 +382,6 @@ function parseConfigSnapshot(raw: Record<string, unknown> | undefined): RaffleCo
     diasLimitePago: isFinite(diasPago) && diasPago >= 1 ? Math.floor(diasPago) : 15,
     diasBloqueo: isFinite(diasBloq) && diasBloq >= 0 ? Math.floor(diasBloq) : 3,
     pmDatos: raw.pmDatos !== undefined ? clampStr(raw.pmDatos, 300) : DEFAULT_RAFFLE_CONFIG.pmDatos,
-    trDatos: raw.trDatos !== undefined ? clampStr(raw.trDatos, 300) : DEFAULT_RAFFLE_CONFIG.trDatos,
-    binanceDatos: raw.binanceDatos !== undefined ? clampStr(raw.binanceDatos, 300) : DEFAULT_RAFFLE_CONFIG.binanceDatos,
     zelleDatos: raw.zelleDatos !== undefined ? clampStr(raw.zelleDatos, 300) : DEFAULT_RAFFLE_CONFIG.zelleDatos,
     efectivoDatos: raw.efectivoDatos !== undefined ? clampStr(raw.efectivoDatos, 300) : DEFAULT_RAFFLE_CONFIG.efectivoDatos,
     usdtDatos: raw.usdtDatos !== undefined ? clampStr(raw.usdtDatos, 300) : DEFAULT_RAFFLE_CONFIG.usdtDatos,
@@ -251,6 +394,8 @@ function parseConfigSnapshot(raw: Record<string, unknown> | undefined): RaffleCo
 
 function buildConfigPayload(cfg: RaffleConfigData) {
   return {
+    brandName: clampStr(cfg.brandName, 80) || DEFAULT_RAFFLE_CONFIG.brandName,
+    brandLogo: sanitizeBrandLogoSrc(cfg.brandLogo),
     tituloRifa: clampStr(cfg.tituloRifa, 120),
     totalNumeros: Math.min(1000, Math.max(1, Math.floor(Number(cfg.totalNumeros) || 50))),
     precioTicketUSD: Number(cfg.precioTicketUSD),
@@ -263,8 +408,6 @@ function buildConfigPayload(cfg: RaffleConfigData) {
     diasLimitePago: Math.min(365, Math.max(1, Math.floor(Number(cfg.diasLimitePago) || 15))),
     diasBloqueo: Math.min(365, Math.max(0, Math.floor(Number(cfg.diasBloqueo) || 0))),
     pmDatos: clampStr(cfg.pmDatos, 300),
-    trDatos: clampStr(cfg.trDatos, 300),
-    binanceDatos: clampStr(cfg.binanceDatos, 300),
     zelleDatos: clampStr(cfg.zelleDatos, 300),
     efectivoDatos: clampStr(cfg.efectivoDatos, 300),
     usdtDatos: clampStr(cfg.usdtDatos, 300),
@@ -427,7 +570,7 @@ export async function submitPaymentReportInFirestore(params: {
   montoUSD: number;
   amountBs: number;
   exchangeRate: number;
-  metodo: PaymentMethodLabel;
+  metodo: ActivePaymentMethodLabel;
   referencia: string;
   currentTickets: Record<string, TicketDoc>;
 }): Promise<string> {
@@ -435,7 +578,7 @@ export async function submitPaymentReportInFirestore(params: {
   const nombre = clampStr(params.nombre, 100);
   const telefono = clampStr(params.telefono, 25);
   const referencia = clampStr(params.referencia, 30);
-  const requiresBankRef = params.metodo === 'Pago Móvil' || params.metodo === 'Transferencia';
+  const requiresBankRef = params.metodo === 'Pago Móvil';
 
   if (cedula.length < 4) throw new Error('Ingresa una cédula válida.');
   if (nombre.length < 2) throw new Error('Ingresa tu nombre completo.');
@@ -443,7 +586,7 @@ export async function submitPaymentReportInFirestore(params: {
   if (!params.numeros.length || params.numeros.length > 50) {
     throw new Error('Selecciona entre 1 y 50 números.');
   }
-  if (!VALID_METHODS.has(params.metodo)) throw new Error('Método de pago inválido.');
+  if (!VALID_ACTIVE_METHODS.has(params.metodo)) throw new Error('Método de pago inválido.');
   if (!referencia) throw new Error('Ingresa la referencia de pago.');
   if (requiresBankRef && !isSixDigitRef(referencia)) {
     throw new Error('La referencia bancaria debe tener exactamente 6 dígitos numéricos.');
@@ -769,103 +912,6 @@ export async function resolvePaymentInFirestore(
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `paymentReports/${report.id}`);
   }
-}
-
-export async function resyncBoardInFirestore(): Promise<number> {
-  const { payments, tickets } = await fetchAdminAllData();
-  const desired = new Map<
-    string,
-    { estatus: TicketStatus; report: PaymentReportDoc }
-  >();
-
-  // Oldest first so newer reports take precedence, and APROBADO wins over PENDIENTE
-  const chronological = payments.slice().reverse();
-  for (const p of chronological) {
-    if (p.estatus === 'PENDIENTE') {
-      for (const n of p.numeros) {
-        const cur = desired.get(n);
-        if (!cur || cur.estatus !== 'PAGADO') {
-          desired.set(n, { estatus: 'ESPERA', report: p });
-        }
-      }
-    } else if (p.estatus === 'APROBADO') {
-      for (const n of p.numeros) {
-        desired.set(n, { estatus: 'PAGADO', report: p });
-      }
-    }
-  }
-
-  let cambios = 0;
-  const ops: (() => void)[] = [];
-  let batch = writeBatch(db);
-  let countInBatch = 0;
-
-  const commitIfNeeded = async (force = false) => {
-    if (countInBatch >= 400 || (force && countInBatch > 0)) {
-      await batch.commit();
-      batch = writeBatch(db);
-      countInBatch = 0;
-    }
-  };
-
-  try {
-    for (const [num, target] of desired.entries()) {
-      const existing = tickets[num];
-      if (!existing || existing.estatus !== target.estatus) {
-        batch.set(doc(db, 'tickets', num), {
-          numero: num,
-          estatus: target.estatus,
-          displayName: maskDisplayName(target.report.nombre),
-          cedulaHash: target.report.cedulaHash,
-          reservedAt: null,
-          paidAt: target.estatus === 'PAGADO' ? serverTimestamp() : null,
-          updatedAt: serverTimestamp(),
-        });
-        batch.set(doc(db, 'ticketContacts', num), {
-          numero: num,
-          cedula: target.report.cedula,
-          cedulaHash: target.report.cedulaHash,
-          nombre: target.report.nombre,
-          telefono: target.report.telefono,
-          updatedAt: serverTimestamp(),
-        });
-        countInBatch += 2;
-        cambios++;
-        await commitIfNeeded();
-      }
-    }
-    await commitIfNeeded(true);
-    void ops;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, 'tickets');
-  }
-  return cambios;
-}
-
-export async function releaseAllReservedInFirestore(): Promise<number> {
-  const { tickets } = await fetchAdminAllData();
-  const toRelease = Object.values(tickets).filter((t) => t.estatus === 'RESERVADO');
-  let released = 0;
-  let batch = writeBatch(db);
-  let ops = 0;
-
-  try {
-    for (const t of toRelease) {
-      batch.delete(doc(db, 'tickets', t.numero));
-      batch.delete(doc(db, 'ticketContacts', t.numero));
-      ops += 2;
-      released++;
-      if (ops >= 400) {
-        await batch.commit();
-        batch = writeBatch(db);
-        ops = 0;
-      }
-    }
-    if (ops > 0) await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, 'tickets');
-  }
-  return released;
 }
 
 export async function releaseSingleTicketInFirestore(numero: string): Promise<void> {

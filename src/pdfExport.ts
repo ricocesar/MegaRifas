@@ -2,6 +2,7 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
   getPaymentFrozenBs,
+  getTicketActivityTimestamp,
   type PaymentReportDoc,
   type RaffleConfigData,
   type TicketContactDoc,
@@ -55,7 +56,7 @@ function addPdfHeader(
   pdf.text(metaRight, pageWidth - 14, 19, { align: 'right' });
 }
 
-function addPageFooters(pdf: jsPDF, label: string): void {
+function addPageFooters(pdf: jsPDF, brand: string, label: string): void {
   const totalPages = pdf.getNumberOfPages();
   const pageWidth = pdf.internal.pageSize.getWidth();
   const pageHeight = pdf.internal.pageSize.getHeight();
@@ -66,7 +67,7 @@ function addPageFooters(pdf: jsPDF, label: string): void {
     pdf.setFont('helvetica', 'normal');
     pdf.setFontSize(8);
     pdf.setTextColor(100, 116, 139);
-    pdf.text(`Mega Rifas · ${label}`, 14, pageHeight - 7);
+    pdf.text(`${brand} · ${label}`, 14, pageHeight - 7);
     pdf.text(`Página ${i} de ${totalPages}`, pageWidth - 14, pageHeight - 7, { align: 'right' });
   }
 }
@@ -79,9 +80,10 @@ export function exportPaymentsToPdf(params: {
   const { payments, config, effectiveRate } = params;
   const pdf = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
   const nowStr = fmtDateTime(Date.now());
+  const brand = (config.brandName || 'MEGA RIFAS').trim();
   const raffleTitle = config.tituloRifa ? `Rifa: ${config.tituloRifa}` : 'Rifa Activa';
 
-  addPdfHeader(pdf, 'MEGA RIFAS · REPORTE DE PAGOS', raffleTitle, `Generado: ${nowStr}`);
+  addPdfHeader(pdf, `${brand.toUpperCase()} · REPORTE DE PAGOS`, raffleTitle, `Generado: ${nowStr}`);
 
   const aprobados = payments.filter((p) => p.estatus === 'APROBADO');
   const pendientes = payments.filter((p) => p.estatus === 'PENDIENTE');
@@ -181,8 +183,8 @@ export function exportPaymentsToPdf(params: {
     margin: { left: 14, right: 14, bottom: 18 },
   });
 
-  addPageFooters(pdf, 'Reporte de Pagos');
-  pdf.save(`mega-rifas-pagos-${new Date().toISOString().slice(0, 10)}.pdf`);
+  addPageFooters(pdf, brand, 'Reporte de Pagos');
+  pdf.save(`pagos-${new Date().toISOString().slice(0, 10)}.pdf`);
 }
 
 export function exportHistorialToPdf(params: {
@@ -194,9 +196,10 @@ export function exportHistorialToPdf(params: {
   const { tickets, contacts, config, filtro } = params;
   const pdf = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
   const nowStr = fmtDateTime(Date.now());
+  const brand = (config.brandName || 'MEGA RIFAS').trim();
   const raffleTitle = `${config.tituloRifa ? `Rifa: ${config.tituloRifa} · ` : ''}Filtro: ${filtro}`;
 
-  addPdfHeader(pdf, 'MEGA RIFAS · HISTORIAL DE BOLETOS', raffleTitle, `Generado: ${nowStr}`);
+  addPdfHeader(pdf, `${brand.toUpperCase()} · HISTORIAL DE BOLETOS`, raffleTitle, `Generado: ${nowStr}`);
 
   const allActive = Object.values(tickets).filter((t) => t.estatus !== 'DISPONIBLE');
   const pagados = allActive.filter((t) => t.estatus === 'PAGADO').length;
@@ -230,7 +233,12 @@ export function exportHistorialToPdf(params: {
 
   const filtered = allActive
     .filter((t) => filtro === 'TODOS' || t.estatus === filtro)
-    .sort((a, b) => a.numero.localeCompare(b.numero));
+    .sort((a, b) => {
+      const diff = getTicketActivityTimestamp(b) - getTicketActivityTimestamp(a);
+      if (diff !== 0) return diff;
+      if (b.updatedAtMs !== a.updatedAtMs) return b.updatedAtMs - a.updatedAtMs;
+      return a.numero.localeCompare(b.numero);
+    });
 
   const rows = filtered.map((t) => {
     const c = contacts[t.numero];
@@ -295,6 +303,6 @@ export function exportHistorialToPdf(params: {
     margin: { left: 14, right: 14, bottom: 18 },
   });
 
-  addPageFooters(pdf, `Historial de Boletos (${filtro})`);
-  pdf.save(`mega-rifas-historial-${filtro.toLowerCase()}-${new Date().toISOString().slice(0, 10)}.pdf`);
+  addPageFooters(pdf, brand, `Historial de Boletos (${filtro})`);
+  pdf.save(`historial-${filtro.toLowerCase()}-${new Date().toISOString().slice(0, 10)}.pdf`);
 }

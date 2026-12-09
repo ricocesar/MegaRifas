@@ -5,6 +5,8 @@
       "description": "Public configuration and payment details for the active Mega Rifas raffle.",
       "type": "object",
       "properties": {
+        "brandName": { "type": "string", "maxLength": 80, "description": "Editable platform brand name shown in header and PDFs" },
+        "brandLogo": { "type": "string", "maxLength": 120000, "description": "Optional platform logo URL (https/http) or compressed raster data URI" },
         "tituloRifa": { "type": "string", "maxLength": 120, "description": "Title of the active raffle" },
         "totalNumeros": { "type": "number", "description": "Total number of tickets in the board (1 to 1000)" },
         "precioTicketUSD": { "type": "number", "description": "Ticket price in USD" },
@@ -17,8 +19,6 @@
         "diasLimitePago": { "type": "number", "description": "Days allowed to pay a reservation" },
         "diasBloqueo": { "type": "number", "description": "Days before draw when reservations are blocked" },
         "pmDatos": { "type": "string", "maxLength": 300, "description": "Pago Movil instructions" },
-        "trDatos": { "type": "string", "maxLength": 300, "description": "Bank transfer instructions" },
-        "binanceDatos": { "type": "string", "maxLength": 300, "description": "Binance Pay instructions" },
         "zelleDatos": { "type": "string", "maxLength": 300, "description": "Zelle instructions" },
         "efectivoDatos": { "type": "string", "maxLength": 300, "description": "Cash payment instructions" },
         "usdtDatos": { "type": "string", "maxLength": 300, "description": "USDT payment instructions" },
@@ -28,6 +28,8 @@
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of last update" }
       },
       "required": [
+        "brandName",
+        "brandLogo",
         "tituloRifa",
         "totalNumeros",
         "precioTicketUSD",
@@ -40,8 +42,6 @@
         "diasLimitePago",
         "diasBloqueo",
         "pmDatos",
-        "trDatos",
-        "binanceDatos",
         "zelleDatos",
         "efectivoDatos",
         "usdtDatos",
