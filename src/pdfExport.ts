@@ -1,8 +1,10 @@
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
+  compareTicketNumbers,
   getPaymentFrozenBs,
   getTicketActivityTimestamp,
+  isValidTicketNumberForTotal,
   type PaymentReportDoc,
   type RaffleConfigData,
   type TicketContactDoc,
@@ -122,7 +124,12 @@ export function exportPaymentsToPdf(params: {
     p.nombre,
     p.cedula,
     p.telefono || '—',
-    p.numeros.map((n) => `#${n}`).join(', '),
+    p.numeros
+      .filter((n) => !/^0+$/.test(n.trim()))
+      .slice()
+      .sort(compareTicketNumbers)
+      .map((n) => `#${n}`)
+      .join(', ') || '—',
     p.metodo,
     p.referencia,
     `Bs ${fmtAmount(getPaymentFrozenBs(p, effectiveRate))}`,
@@ -201,7 +208,9 @@ export function exportHistorialToPdf(params: {
 
   addPdfHeader(pdf, `${brand.toUpperCase()} · HISTORIAL DE BOLETOS`, raffleTitle, `Generado: ${nowStr}`);
 
-  const allActive = Object.values(tickets).filter((t) => t.estatus !== 'DISPONIBLE');
+  const allActive = Object.values(tickets).filter(
+    (t) => t.estatus !== 'DISPONIBLE' && isValidTicketNumberForTotal(t.numero, config.totalNumeros)
+  );
   const pagados = allActive.filter((t) => t.estatus === 'PAGADO').length;
   const espera = allActive.filter((t) => t.estatus === 'ESPERA').length;
   const reservados = allActive.filter((t) => t.estatus === 'RESERVADO').length;
@@ -237,7 +246,7 @@ export function exportHistorialToPdf(params: {
       const diff = getTicketActivityTimestamp(b) - getTicketActivityTimestamp(a);
       if (diff !== 0) return diff;
       if (b.updatedAtMs !== a.updatedAtMs) return b.updatedAtMs - a.updatedAtMs;
-      return a.numero.localeCompare(b.numero);
+      return compareTicketNumbers(a.numero, b.numero);
     });
 
   const rows = filtered.map((t) => {

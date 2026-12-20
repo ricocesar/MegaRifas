@@ -137,6 +137,31 @@ export function normalizeDigits(v: unknown): string {
   return String(v === undefined || v === null ? '' : v).replace(/\D/g, '');
 }
 
+export function getTicketPadding(totalNumeros: number): number {
+  return totalNumeros >= 1000 ? 3 : 2;
+}
+
+export function formatTicketNumber(index: number, totalNumeros: number): string {
+  return String(index).padStart(getTicketPadding(totalNumeros), '0');
+}
+
+export function isValidTicketNumberForTotal(num: string, totalNumeros: number): boolean {
+  const safeTotal = Math.min(1000, Math.max(1, Math.floor(Number(totalNumeros) || 0)));
+  if (!safeTotal) return false;
+  const trimmed = String(num || '').trim();
+  if (!/^[0-9]{2,4}$/.test(trimmed)) return false;
+  const idx = parseInt(trimmed, 10);
+  if (!isFinite(idx) || idx < 1 || idx > safeTotal) return false;
+  return formatTicketNumber(idx, safeTotal) === trimmed;
+}
+
+export function compareTicketNumbers(a: string, b: string): number {
+  const na = parseInt(a, 10);
+  const nb = parseInt(b, 10);
+  if (isFinite(na) && isFinite(nb) && na !== nb) return na - nb;
+  return a.localeCompare(b);
+}
+
 export function normalizeAdminEmail(raw: unknown): string {
   return String(raw === undefined || raw === null ? '' : raw)
     .trim()
@@ -504,6 +529,7 @@ export async function reserveTicketsInFirestore(params: {
   nombre: string;
   telefono: string;
   numeros: string[];
+  totalNumeros?: number;
 }): Promise<void> {
   const cedula = normalizeDigits(params.cedula).slice(0, 20);
   const nombre = clampStr(params.nombre, 100);
@@ -513,6 +539,14 @@ export async function reserveTicketsInFirestore(params: {
   if (telefono.length < 7) throw new Error('Ingresa un teléfono WhatsApp válido.');
   if (!params.numeros.length || params.numeros.length > 50) {
     throw new Error('Selecciona entre 1 y 50 números.');
+  }
+  const invalidNum = params.numeros.find((n) =>
+    params.totalNumeros !== undefined
+      ? !isValidTicketNumberForTotal(n, params.totalNumeros)
+      : !/^[0-9]{2,4}$/.test(n) || /^0+$/.test(n)
+  );
+  if (invalidNum) {
+    throw new Error(`El número #${invalidNum} no está dentro del rango válido.`);
   }
 
   const cedulaHash = await sha256Hex(cedula);
@@ -567,6 +601,7 @@ export async function submitPaymentReportInFirestore(params: {
   nombre: string;
   telefono: string;
   numeros: string[];
+  totalNumeros?: number;
   montoUSD: number;
   amountBs: number;
   exchangeRate: number;
@@ -585,6 +620,14 @@ export async function submitPaymentReportInFirestore(params: {
   if (telefono.length < 7) throw new Error('Ingresa un teléfono WhatsApp válido.');
   if (!params.numeros.length || params.numeros.length > 50) {
     throw new Error('Selecciona entre 1 y 50 números.');
+  }
+  const invalidNum = params.numeros.find((n) =>
+    params.totalNumeros !== undefined
+      ? !isValidTicketNumberForTotal(n, params.totalNumeros)
+      : !/^[0-9]{2,4}$/.test(n) || /^0+$/.test(n)
+  );
+  if (invalidNum) {
+    throw new Error(`El número #${invalidNum} no está dentro del rango válido.`);
   }
   if (!VALID_ACTIVE_METHODS.has(params.metodo)) throw new Error('Método de pago inválido.');
   if (!referencia) throw new Error('Ingresa la referencia de pago.');

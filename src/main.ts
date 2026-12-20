@@ -9,15 +9,18 @@ import {
 } from './firebase';
 import {
   DEFAULT_RAFFLE_CONFIG,
+  compareTicketNumbers,
   compressLogoImage,
   editTicketInFirestore,
   ensureConfigSeeded,
   fetchAdminAllData,
   fetchLiveBcvRate,
+  formatTicketNumber,
   getPaymentFrozenBs,
   getTicketActivityTimestamp,
   isSixDigitRef,
   isValidAdminEmailFormat,
+  isValidTicketNumberForTotal,
   normalizeAdminEmail,
   normalizeAdminEmails,
   normalizeDigits,
@@ -442,13 +445,10 @@ function guardarMiPerfilLocal(p: { cedula: string; nombre: string; telefono: str
 function depurarSeleccionados(): void {
   if (!seleccionados.length) return;
   const total = currentConfig.totalNumeros;
-  const dig = total >= 1000 ? 3 : 2;
   const myReserved = participanteConsultado?.reservados || [];
 
   seleccionados = seleccionados.filter((num) => {
-    const idx = parseInt(num, 10);
-    if (!isFinite(idx) || idx < 0 || idx >= total) return false;
-    if (String(idx).padStart(dig, '0') !== num) return false;
+    if (!isValidTicketNumberForTotal(num, total)) return false;
     const est = currentTickets[num]?.estatus || 'DISPONIBLE';
     if (est === 'DISPONIBLE') return true;
     if (est === 'RESERVADO' && myReserved.includes(num)) return true;
@@ -551,15 +551,14 @@ function renderAll(): void {
 
   // Stats, inclusive Top 3 (PAGADO + RESERVADO + ESPERA) & expanded Live Feed
   const total = cfg.totalNumeros;
-  const dig = total >= 1000 ? 3 : 2;
   let vendidos = 0;
   let reservados = 0;
   let espera = 0;
   const buyerCounts = new Map<string, { displayName: string; cantidad: number }>();
   const feedItems: { nombre: string; numero: string; estatus: TicketStatus; ts: number }[] = [];
 
-  for (let i = 0; i < total; i++) {
-    const num = String(i).padStart(dig, '0');
+  for (let i = 1; i <= total; i++) {
+    const num = formatTicketNumber(i, total);
     const t = currentTickets[num];
     if (!t || t.estatus === 'DISPONIBLE') continue;
 
@@ -732,10 +731,9 @@ function renderizarTablero(force = false): void {
   const grid = $('gridTablero');
   if (!grid) return;
   const total = currentConfig.totalNumeros;
-  const dig = total >= 1000 ? 3 : 2;
   const statusList: string[] = [];
-  for (let i = 0; i < total; i++) {
-    const num = String(i).padStart(dig, '0');
+  for (let i = 1; i <= total; i++) {
+    const num = formatTicketNumber(i, total);
     statusList.push(currentTickets[num]?.estatus || 'DISPONIBLE');
   }
   const sig = `${total}:${statusList.join(',')}`;
@@ -747,12 +745,12 @@ function renderizarTablero(force = false): void {
 
   const selSet = new Set(seleccionados);
   const parts = new Array<string>(total);
-  for (let i = 0; i < total; i++) {
-    const numStr = String(i).padStart(dig, '0');
-    const est = statusList[i];
+  for (let i = 1; i <= total; i++) {
+    const numStr = formatTicketNumber(i, total);
+    const est = statusList[i - 1];
     const clase = est === 'DISPONIBLE' && selSet.has(numStr) ? 'num-SELECCIONADO' : `num-${est}`;
     const disabled = est !== 'DISPONIBLE' ? ' disabled' : '';
-    parts[i] = `<button type="button" data-num="${numStr}" data-est="${est}" class="num-btn ${clase}"${disabled}>${numStr}</button>`;
+    parts[i - 1] = `<button type="button" data-num="${numStr}" data-est="${est}" class="num-btn ${clase}"${disabled}>${numStr}</button>`;
   }
   grid.innerHTML = parts.join('');
 }
@@ -779,6 +777,10 @@ function actualizarBotonNumero(num: string): void {
 }
 
 function tocarNumero(num: string, est: string): void {
+  if (!isValidTicketNumberForTotal(num, currentConfig.totalNumeros)) {
+    notificar('Número fuera del rango activo', 'error');
+    return;
+  }
   if (est === 'PAGADO') {
     notificar('Este número ya fue pagado', 'error');
     return;
@@ -834,11 +836,10 @@ function actualizarBarraFlotante(): void {
 
 function seleccionarAzar(): void {
   const total = currentConfig.totalNumeros;
-  const dig = total >= 1000 ? 3 : 2;
   const selSet = new Set(seleccionados);
   const disp: string[] = [];
-  for (let i = 0; i < total; i++) {
-    const s = String(i).padStart(dig, '0');
+  for (let i = 1; i <= total; i++) {
+    const s = formatTicketNumber(i, total);
     const est = currentTickets[s]?.estatus || 'DISPONIBLE';
     if (est === 'DISPONIBLE' && !selSet.has(s)) disp.push(s);
   }
@@ -869,7 +870,9 @@ function recomputarConsultaParticipante(cedula: string, cedulaHash: string): voi
   let displayName = '';
   let earliestReservedMs: number | null = null;
 
-  const sortedTickets = Object.values(currentTickets).sort((a, b) => a.numero.localeCompare(b.numero));
+  const sortedTickets = Object.values(currentTickets)
+    .filter((t) => isValidTicketNumberForTotal(t.numero, currentConfig.totalNumeros))
+    .sort((a, b) => compareTicketNumbers(a.numero, b.numero));
   for (const t of sortedTickets) {
     if (t.cedulaHash !== cedulaHash || t.estatus === 'DISPONIBLE') continue;
     if (!displayName && t.displayName) displayName = t.displayName;
@@ -1056,7 +1059,7 @@ function abrirModalCheckout(modo: 'RESERVADO' | 'PAGAR'): void {
   if (tit) tit.textContent = modo === 'RESERVADO' ? 'Reservar Boletos' : 'Reportar Pago';
   if (sub) sub.textContent = modo === 'RESERVADO' ? 'Reserva sin pagar ahora' : 'Elige cómo quieres pagar';
   if (cant) cant.textContent = `${seleccionados.length} boleto(s)`;
-  if (nums) nums.textContent = `#${seleccionados.join(' · #')}`;
+  if (nums) nums.textContent = `#${seleccionados.slice().sort(compareTicketNumbers).join(' · #')}`;
   if (tBs) tBs.textContent = `Bs ${fmt(totalBs)}`;
 
   const blq = $('bloqueDatosPago');
@@ -1126,6 +1129,12 @@ async function ejecutarCheckout(): Promise<void> {
   guardarMiPerfilLocal({ cedula, nombre, telefono });
   const btn = $<HTMLButtonElement>('btnEjecutarCheckout');
 
+  depurarSeleccionados();
+  if (!seleccionados.length) {
+    notificar('Selecciona al menos un número válido dentro del rango actual', 'error');
+    return;
+  }
+
   if (modoCheckoutActual === 'RESERVADO') {
     setBtnLoading(btn, true, 'Reservando...');
     try {
@@ -1133,7 +1142,8 @@ async function ejecutarCheckout(): Promise<void> {
         cedula,
         nombre,
         telefono,
-        numeros: seleccionados.slice(),
+        numeros: seleccionados.slice().sort(compareTicketNumbers),
+        totalNumeros: currentConfig.totalNumeros,
       });
       seleccionados = [];
       actualizarBarraFlotante();
@@ -1160,7 +1170,7 @@ async function ejecutarCheckout(): Promise<void> {
     if (currentConfig.tasaManual <= 0) {
       await refreshLiveBcvRate(false);
     }
-    const purchasedNums = seleccionados.slice();
+    const purchasedNums = seleccionados.slice().sort(compareTicketNumbers);
     const appliedRate = getEffectiveRate();
     const totalUSD = Number((purchasedNums.length * currentConfig.precioTicketUSD).toFixed(2));
     const totalBs = Number((purchasedNums.length * getTicketPriceBs()).toFixed(2));
@@ -1171,6 +1181,7 @@ async function ejecutarCheckout(): Promise<void> {
       nombre,
       telefono,
       numeros: purchasedNums,
+      totalNumeros: currentConfig.totalNumeros,
       montoUSD: totalUSD,
       amountBs: totalBs,
       exchangeRate: appliedRate,
@@ -1348,6 +1359,7 @@ function computeVencimientos(data: AdminCache) {
 
   Object.values(data.tickets).forEach((t) => {
     if (t.estatus !== 'RESERVADO') return;
+    if (!isValidTicketNumberForTotal(t.numero, currentConfig.totalNumeros)) return;
     const c = data.contacts[t.numero];
     const key = t.cedulaHash || t.numero;
     const ts = t.reservedAtMs || t.updatedAtMs;
@@ -1372,7 +1384,7 @@ function computeVencimientos(data: AdminCache) {
       const diasRestantes = Math.ceil((limiteMs - Date.now()) / 86400000);
       return {
         ...item,
-        numeros: item.numeros.sort(),
+        numeros: item.numeros.sort(compareTicketNumbers),
         diasRestantes,
         vencida: diasRestantes < 0,
       };
@@ -1414,13 +1426,22 @@ async function cargarPagosPendientesAdmin(): Promise<void> {
     let reservados = 0;
     let espera = 0;
     Object.values(data.tickets).forEach((t) => {
+      if (!isValidTicketNumberForTotal(t.numero, total)) return;
       if (t.estatus === 'PAGADO') vendidos++;
       else if (t.estatus === 'RESERVADO') reservados++;
       else if (t.estatus === 'ESPERA') espera++;
     });
     const disponibles = Math.max(0, total - vendidos - reservados - espera);
+    const hasLegacyZero = Boolean(data.tickets['00'] || data.contacts['00']);
 
-    let html = '<div class="bg-emerald-50 border border-emerald-200 rounded-xl p-3.5">';
+    let html = '';
+    if (hasLegacyZero) {
+      html += '<div class="rounded-xl bg-amber-50 border border-amber-300 p-3 flex items-center justify-between gap-2 text-xs">';
+      html += '<span class="font-bold text-amber-900">⚠️ Registro temporal #00 detectado. Solo se eliminará el #00.</span>';
+      html += '<button type="button" data-admin-action="retirar-00" class="bg-amber-600 hover:bg-amber-700 text-white font-black px-3 py-1.5 rounded-lg shrink-0">Retirar #00</button>';
+      html += '</div>';
+    }
+    html += '<div class="bg-emerald-50 border border-emerald-200 rounded-xl p-3.5">';
     html += '<div class="text-[10px] font-black text-emerald-700 uppercase mb-1">💰 Ingresos Aprobados</div>';
     html += `<div class="text-2xl font-black text-emerald-900 font-mono">Bs ${fmt(totalBs)}</div>`;
     html += `<div class="text-xs font-bold text-emerald-700 font-mono">$${fmt(totalUSD)}</div>`;
@@ -1603,8 +1624,16 @@ async function cargarHistorialAdmin(): Promise<void> {
 
   try {
     const data = await refrescarDatosAdmin();
+    const hasLegacyZero = Boolean(data.tickets['00'] || data.contacts['00']);
     const filters: Array<'TODOS' | 'PAGADO' | 'ESPERA' | 'RESERVADO'> = ['TODOS', 'PAGADO', 'ESPERA', 'RESERVADO'];
-    let html = '<div class="flex items-center justify-between gap-2 mb-2">';
+    let html = '';
+    if (hasLegacyZero) {
+      html += '<div class="rounded-xl bg-amber-50 border border-amber-300 p-3 flex items-center justify-between gap-2 text-xs mb-2">';
+      html += '<span class="font-bold text-amber-900">⚠️ Registro temporal #00 detectado. Solo se eliminará el #00.</span>';
+      html += '<button type="button" data-admin-action="retirar-00" class="bg-amber-600 hover:bg-amber-700 text-white font-black px-3 py-1.5 rounded-lg shrink-0">Retirar #00</button>';
+      html += '</div>';
+    }
+    html += '<div class="flex items-center justify-between gap-2 mb-2">';
     html += '<div class="flex gap-1.5 overflow-x-auto pb-1">';
     for (const f of filters) {
       const on = historialFiltro === f;
@@ -1616,12 +1645,17 @@ async function cargarHistorialAdmin(): Promise<void> {
 
     // Strict chronological order: most recent -> oldest by exact date & time timestamp
     const lista = Object.values(data.tickets)
-      .filter((t) => t.estatus !== 'DISPONIBLE' && (historialFiltro === 'TODOS' || t.estatus === historialFiltro))
+      .filter(
+        (t) =>
+          t.estatus !== 'DISPONIBLE' &&
+          isValidTicketNumberForTotal(t.numero, currentConfig.totalNumeros) &&
+          (historialFiltro === 'TODOS' || t.estatus === historialFiltro)
+      )
       .sort((a, b) => {
         const diff = getTicketActivityTimestamp(b) - getTicketActivityTimestamp(a);
         if (diff !== 0) return diff;
         if (b.updatedAtMs !== a.updatedAtMs) return b.updatedAtMs - a.updatedAtMs;
-        return a.numero.localeCompare(b.numero);
+        return compareTicketNumbers(a.numero, b.numero);
       });
 
     if (!lista.length) {
@@ -1710,6 +1744,10 @@ async function guardarEdicionTicket(): Promise<void> {
   const nombre = ($<HTMLInputElement>('editNombre')?.value || '').trim();
   const telefono = ($<HTMLInputElement>('editTelefono')?.value || '').trim();
   if (!numero) return;
+  if (estatus !== 'DISPONIBLE' && !isValidTicketNumberForTotal(numero, currentConfig.totalNumeros)) {
+    notificar(`El número #${numero} está fuera del rango 01–${formatTicketNumber(currentConfig.totalNumeros, currentConfig.totalNumeros)}.`, 'error');
+    return;
+  }
 
   const btn = $<HTMLButtonElement>('btnGuardarEdicion');
   setBtnLoading(btn, true, 'Guardando...');
@@ -1737,6 +1775,27 @@ function confirmarLiberarTicket(numero: string): void {
         await releaseSingleTicketInFirestore(numero);
         notificar(`✅ #${numero} liberado`, 'success');
         await cargarHistorialAdmin();
+      } catch (e) {
+        notificar(formatErrorMessage(e, 'admin'), 'error');
+      }
+    },
+    true
+  );
+}
+
+function confirmarRetirarTicketCero(): void {
+  if (!exigirSesionAdminEnPanel()) return;
+  mostrarConfirm(
+    '¿Retirar únicamente el #00?',
+    'Se eliminarán únicamente <b>tickets/00</b> y <b>ticketContacts/00</b> en Firestore. Ningún otro boleto, participante, pago ni historial será modificado.',
+    'fa-trash-can',
+    async (ok) => {
+      if (!ok) return;
+      try {
+        await releaseSingleTicketInFirestore('00');
+        notificar('✅ Registro temporal #00 retirado de Firestore', 'success');
+        if (activeAdminTab === 'his') await cargarHistorialAdmin();
+        else await cargarPagosPendientesAdmin();
       } catch (e) {
         notificar(formatErrorMessage(e, 'admin'), 'error');
       }
@@ -2144,6 +2203,10 @@ function wireEvents(): void {
     const admAct = target.closest<HTMLElement>('[data-admin-action]');
     if (admAct?.dataset.adminAction === 'pdf-pagos') {
       void exportarPagosPDFAdmin();
+      return;
+    }
+    if (admAct?.dataset.adminAction === 'retirar-00') {
+      confirmarRetirarTicketCero();
     }
   });
 
@@ -2152,6 +2215,10 @@ function wireEvents(): void {
     const admAct = target.closest<HTMLElement>('[data-admin-action]');
     if (admAct?.dataset.adminAction === 'pdf-hist') {
       void exportarHistorialPDFAdmin();
+      return;
+    }
+    if (admAct?.dataset.adminAction === 'retirar-00') {
+      confirmarRetirarTicketCero();
       return;
     }
     const filterBtn = target.closest<HTMLElement>('[data-hist-filter]');
